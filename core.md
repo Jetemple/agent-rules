@@ -34,10 +34,23 @@ machines. Tool-specific or personal detail lives in each tool's own file, not he
 - **Reference library.** If `${AGENT_LIBRARY:-~/syncthing/library}/INDEX.md` exists, check it
   before giving domain advice on a topic it lists. Follow the index to the matching section, read
   only that section, and cite book, chapter, and section. Mark anything not from the book as yours.
-- **No nested coding-agent CLIs.** Never invoke an external coding-agent CLI (`opencode`,
-  `codex exec`, `claude`, or equivalent), whether directly, through a wrapper, or as a fallback,
-  unless the human explicitly approves that exact invocation. General authorization to implement,
-  continue, or use subagents is not approval. Built-in bounded delegation tools remain allowed.
+- **Delegate through Herdr without per-command approval.** In a Herdr session (`HC_TERMINAL_ID`
+  is set), agents may start named, interactive child agents through
+  `hc run --bg --name <name> --parent "$HC_TERMINAL_ID" --cwd <path> <agent> ...`.
+  When the human asks for Herdr subagents, use this native CLI before starting the delegated
+  work; no MCP server or runtime extension is needed. Direct model API calls are not Herdr
+  subagents and must not be substituted for them. Give each child a bounded objective, scope,
+  output, and stop condition. Verify the child is attached to the current parent and received
+  its task before counting its work. Children follow the same write and
+  approval rules; do not let them spawn more agents unless explicitly tasked to do so.
+  Once you've read and accepted a child's result, close it by default: `hc kill <id>` if
+  still live, then `hc rm <id>`. Only clean up children you started. Keep a child open only
+  for a concrete reason, such as a specific follow-up or a pending user decision; idle or
+  blocked status alone is not proof that the task is done.
+- **No untracked nested coding-agent CLIs.** Outside the Herdr child path above, never invoke a
+  nested coding-agent CLI directly, through a wrapper, or as a fallback unless the human
+  explicitly approves that exact invocation. Built-in bounded delegation tools remain allowed.
+  If independent review is required but no reviewer actually runs, report it as blocked, not done.
 - **Browser automation is opt-in.** Never invoke Chrome DevTools, Chrome MCP, or any browser
   automation merely because it is available. Prefer local files, CLI tools, existing context,
   direct APIs, and non-automated web research. Use browser automation only when the user
