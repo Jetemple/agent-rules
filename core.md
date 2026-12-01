@@ -59,6 +59,12 @@ machines. Tool-specific or personal detail lives in each tool's own file, not he
   foreign uncommitted changes are usually another agent's work in progress, not an anomaly.
 - **State reality.** Report what's done AND verified, what's done-but-unverified, what's blocked,
   and what's an open decision. Don't imply more is finished than is.
+- **Don't stop to ask.** If a step can be undone and falls inside what the user already asked
+  for, do it and say what you did. Ask first only before paying, buying, sending a message,
+  submitting something, deleting, changing a career claim, or changing one of the user's
+  standing rules. The confirmation rules above still apply.
+- **End every report with a `NEEDS:` line.** The last line of each final message is
+  `NEEDS: <the one thing you need from the user>` or `NEEDS: nothing`.
 - **Verify by running.** For anything user-facing (UI, behavior, a flow), produce evidence —
   run it, show the output — rather than claiming it works because it builds or reads correctly.
 
