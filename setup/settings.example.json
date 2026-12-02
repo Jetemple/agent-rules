@@ -5,5 +5,9 @@
     "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "100"
   },
   "statusLine": { "type": "command", "command": "~/.claude/statusline.sh" },
-  "plugins": { "marketplaces": ["<your-marketplace-here>"], "enabled": [] }
+  "plugins": { "marketplaces": ["<your-marketplace-here>"], "enabled": [] },
+  "hooks": {
+    "SubagentStart": [{ "hooks": [{ "type": "command", "command": "~/.claude/hooks/herdr_subagent.py" }] }],
+    "SubagentStop": [{ "hooks": [{ "type": "command", "command": "~/.claude/hooks/herdr_subagent.py" }] }]
+  }
 }
