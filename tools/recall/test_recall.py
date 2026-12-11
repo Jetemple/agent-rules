@@ -692,14 +692,18 @@ class RecallEmbedAttemptTests(unittest.TestCase):
 class _RecallCursor:
     """Minimal cursor for exercising cmd_recall ranking paths. Vector scan
     returns vec_ids in order; FTS MATCH returns fts_ids; row lookups return a
-    synthetic chunk. `rank_raises` forces a damaged-rank FTS error once."""
+    synthetic chunk. `rank_raises` forces a damaged-rank FTS error once.
+    `best_distance` is the cosine distance of the first vector row (0.0 = an
+    exact match, so no low-confidence note by default)."""
 
-    def __init__(self, has_rel, vec_ids, fts_ids, rows, rank_raises=False):
+    def __init__(self, has_rel, vec_ids, fts_ids, rows, rank_raises=False,
+                 best_distance=0.0):
         self.has_rel = has_rel
         self.vec_ids = vec_ids
         self.fts_ids = fts_ids
         self.rows = rows
         self.rank_raises = rank_raises
+        self.best_distance = best_distance
         self._result = []
 
     def execute(self, sql, params=()):
@@ -709,8 +713,10 @@ class _RecallCursor:
             if self.has_rel:
                 cols.insert(3, "rel")
             self._result = [(i, n, "", 0, None, 0) for i, n in enumerate(cols)]
-        elif "order by vector_distance_cos" in s:
-            self._result = [(i,) for i in self.vec_ids]
+        elif "vector_distance_cos" in s:
+            # (id, distance) rows, closest first
+            self._result = [(i, self.best_distance + n * 0.01)
+                            for n, i in enumerate(self.vec_ids)]
         elif "from fts where fts match" in s and "order by rank" in s:
             if self.rank_raises:
                 self.rank_raises = False
@@ -1012,6 +1018,64 @@ class RecallSnippetTests(unittest.TestCase):
         self.assertEqual(lines[0], "[V+K] n/a.md:7")
         self.assertTrue(lines[1].startswith("    … "))
         self.assertIn("lease renewal", lines[1])
+
+
+class RecallLowConfidenceTests(unittest.TestCase):
+    """A weak best match gets one note line before the hits; hit lines are unchanged."""
+
+    NOTE = "the answer may not be in the index."
+
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.module = load_engine(Path(self._td.name), {
+            "sources": [{"label": "notes", "path": "~/notes"}], "retrieval_mode": "hybrid"})
+        self.rows = {i: ("notes", "/machine/notes/a.md", "a.md", 10, f"chunk {i} body")
+                     for i in (5, 6, 9)}
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    def _search(self, best_distance, embed_ok=True):
+        cur = _RecallCursor(True, vec_ids=[5, 6], fts_ids=[9, 5], rows=self.rows,
+                            best_distance=best_distance)
+        con = types.SimpleNamespace(cursor=lambda: cur)
+        embed = (mock.Mock(return_value=[0.0] * 768) if embed_ok
+                 else mock.Mock(side_effect=self.module.EmbedUnavailable("down")))
+        log = mock.Mock()
+        with mock.patch.object(self.module, "connect", return_value=(con, cur)), \
+             mock.patch.object(self.module, "embed", embed), \
+             mock.patch.object(self.module, "_log_query", log), \
+             contextlib.redirect_stdout(io.StringIO()) as out, \
+             contextlib.redirect_stderr(io.StringIO()):
+            self.module.cmd_recall("where is the lease", k=3)
+        return out.getvalue(), log.call_args.args[0]
+
+    def test_low_best_match_prints_the_note_first(self):
+        sim = self.module.LOW_CONFIDENCE_SIM - 0.05
+        out, _ = self._search(best_distance=1 - sim)
+        first = out.splitlines()[0]
+        self.assertEqual(first, f"note: low confidence (best match {sim:.2f}); {self.NOTE}")
+
+    def test_high_best_match_prints_no_note(self):
+        out, _ = self._search(best_distance=1 - (self.module.LOW_CONFIDENCE_SIM + 0.05))
+        self.assertNotIn("low confidence", out)
+        self.assertTrue(out.startswith("[V+K] notes/a.md:10\n"))
+
+    def test_keyword_fallback_prints_no_note(self):
+        out, record = self._search(best_distance=0.99, embed_ok=False)
+        self.assertNotIn("low confidence", out)
+        self.assertIn("[K] notes/a.md:10", out)
+        self.assertIsNone(record["best_sim"])
+
+    def test_log_record_has_the_rounded_best_similarity(self):
+        _, record = self._search(best_distance=0.123456789)
+        self.assertEqual(record["best_sim"], round(1 - 0.123456789, 4))
+
+    def test_hit_lines_are_identical_with_and_without_the_note(self):
+        low, _ = self._search(best_distance=0.99)
+        high, _ = self._search(best_distance=0.01)
+        self.assertEqual(low.splitlines()[1:], high.splitlines())
+        self.assertEqual(len(low.splitlines()), len(high.splitlines()) + 1)
 
 
 class RecallAddTests(unittest.TestCase):

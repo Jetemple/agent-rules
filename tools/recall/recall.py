@@ -32,6 +32,12 @@ HOME      = os.path.expanduser("~")
 DIM       = 768
 CHUNK_MAX = 1100          # chars per chunk (soft)
 RRF_K     = 60            # reciprocal-rank-fusion constant
+# A search whose closest chunk has a lower cosine similarity than this prints a
+# low-confidence note. Chosen 2026-12-11 from the golden cases (356 answerable,
+# 25 no-answer) on a 5,352-chunk snapshot: the highest value that keeps at least
+# 98% of answerable queries at or above it. There it flagged 21/25 no-answer and
+# 7/356 answerable queries; on a 52,568-chunk copy, 20/25 and 5/356.
+LOW_CONFIDENCE_SIM = 0.3641
 SPLIT_FLOOR = 200         # chars; a rejected piece this short is not split further
 # What the embedding server says when one input is over its token limit. Some
 # llama.cpp builds send this with HTTP 500, so the status code cannot be trusted.
@@ -802,15 +808,19 @@ def cmd_recall(q, k=5, pool=20, mode=None, caller=None):
     }
     # vector ranking: exact brute-force cosine scan (libSQL native fn). If the
     # embedder is unreachable, degrade to keyword-only instead of crashing.
-    vec_ids = []
+    vec_ids, best_sim = [], None
     try:
         qv = str(embed(q, is_query=True))
-        cur.execute("""SELECT id FROM chunks
-                       ORDER BY vector_distance_cos(emb, vector32(?)) LIMIT ?""", (qv, pool))
-        vec_ids = [r[0] for r in cur.fetchall()]
+        cur.execute("""SELECT id, vector_distance_cos(emb, vector32(?)) AS d FROM chunks
+                       ORDER BY d LIMIT ?""", (qv, pool))
+        rows = cur.fetchall()
+        vec_ids = [r[0] for r in rows]
+        if rows:
+            best_sim = 1 - rows[0][1]     # cosine similarity of the closest chunk
     except EmbedUnavailable as e:
         print(f"recall: embedder unavailable ({e}); falling back to keyword-only.",
               file=sys.stderr)
+    record["best_sim"] = round(best_sim, 4) if best_sim is not None else None
     # keyword ranking is always computed: V+K tagging, hybrid fusion, and the sole
     # signal when the embedder is down.
     fts_ids = _fts_ids(cur, q, pool)
@@ -830,6 +840,9 @@ def cmd_recall(q, k=5, pool=20, mode=None, caller=None):
         record["ms"] = round((time.time() - started) * 1000)
         _log_query(record)
         return
+    if best_sim is not None and best_sim < LOW_CONFIDENCE_SIM:
+        print(f"note: low confidence (best match {best_sim:.2f}); "
+              f"the answer may not be in the index.")
     cols = _chunk_select_columns(cur)
     for cid in top:
         cur.execute(f"SELECT {cols} FROM chunks WHERE id=?", (cid,))
