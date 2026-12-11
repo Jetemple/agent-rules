@@ -240,17 +240,31 @@ QUERY_LOG     = CFG["query_log"]
 QUERY_LOG_MAX_BYTES = 5 * 1024 * 1024   # then the file rotates to queries.jsonl.1
 
 # ---- embedding --------------------------------------------------------------
-def embed(text, is_query, _tries=5):
+# A search makes one short attempt: cmd_recall falls back to keyword-only at once,
+# so waiting out retries only delays the answer. Indexing keeps the long retries.
+QUERY_EMBED_TIMEOUT = 5   # seconds
+
+
+def embed(text, is_query, _tries=None):
     # EmbeddingGemma documented retrieval prompts
     prompt = (f"task: search result | query: {text}" if is_query
               else f"title: none | text: {text}")
     body = json.dumps({"model": MODEL, "input": prompt}).encode()
+    if _tries is None:
+        _tries = 1 if is_query else 5
+    timeout = QUERY_EMBED_TIMEOUT if is_query else 120
     for attempt in range(_tries):
         try:
             req = urllib.request.Request(EMBED_URL, data=body,
                                          headers={"Content-Type": "application/json"})
-            with urllib.request.urlopen(req, timeout=120) as r:
-                return json.load(r)["data"][0]["embedding"]
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                raw = r.read()
+            try:
+                return json.loads(raw)["data"][0]["embedding"]
+            except (KeyError, IndexError, TypeError, ValueError) as e:
+                # a reply we cannot read will not improve on retry
+                raise EmbedUnavailable(
+                    f"embedder sent an unexpected reply: {raw[:200]!r}") from e
         except (urllib.error.URLError, ConnectionError, OSError) as e:
             if isinstance(e, urllib.error.HTTPError):
                 detail = e.read(300)

@@ -590,6 +590,105 @@ class RecallOversizeChunkTests(unittest.TestCase):
             con.close()
 
 
+class _Reply:
+    """A 200 response body for a patched urlopen."""
+
+    def __init__(self, body):
+        self.body = body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def read(self):
+        return self.body
+
+
+class RecallEmbedAttemptTests(unittest.TestCase):
+    """A search fails fast when the embedder is down; indexing rides it out."""
+
+    def _module(self, td, mode="vector"):
+        return load_engine(Path(td), {"sources": [{"label": "n", "path": "~/n"}],
+                                      "retrieval_mode": mode})
+
+    def test_query_makes_one_attempt_with_the_short_timeout(self):
+        with tempfile.TemporaryDirectory() as td:
+            module = self._module(td)
+            urlopen = mock.Mock(side_effect=urllib.error.URLError("connection refused"))
+            sleep = mock.Mock()
+            with mock.patch.object(module.urllib.request, "urlopen", urlopen), \
+                 mock.patch("time.sleep", sleep):
+                with self.assertRaises(module.EmbedUnavailable):
+                    module.embed("x", is_query=True)
+            self.assertEqual(urlopen.call_count, 1)
+            self.assertEqual(urlopen.call_args.kwargs["timeout"], module.QUERY_EMBED_TIMEOUT)
+            self.assertEqual(module.QUERY_EMBED_TIMEOUT, 5)
+            sleep.assert_not_called()
+
+    def test_indexing_still_retries_with_the_long_timeout(self):
+        with tempfile.TemporaryDirectory() as td:
+            module = self._module(td)
+            urlopen = mock.Mock(side_effect=urllib.error.URLError("connection refused"))
+            with mock.patch.object(module.urllib.request, "urlopen", urlopen), \
+                 mock.patch("time.sleep"):
+                with self.assertRaises(module.EmbedUnavailable):
+                    module.embed("x", is_query=False)
+            self.assertEqual(urlopen.call_count, 5)
+            self.assertEqual({c.kwargs["timeout"] for c in urlopen.call_args_list}, {120})
+
+    def test_a_query_timeout_is_one_attempt_too(self):
+        with tempfile.TemporaryDirectory() as td:
+            module = self._module(td)
+            urlopen = mock.Mock(side_effect=TimeoutError("timed out"))
+            with mock.patch.object(module.urllib.request, "urlopen", urlopen), \
+                 mock.patch("time.sleep"):
+                with self.assertRaises(module.EmbedUnavailable):
+                    module.embed("x", is_query=True)
+            self.assertEqual(urlopen.call_count, 1)
+
+    def test_a_good_reply_returns_the_vector(self):
+        with tempfile.TemporaryDirectory() as td:
+            module = self._module(td)
+            reply = _Reply(b'{"data": [{"embedding": [0.5, 0.25]}]}')
+            with mock.patch.object(module.urllib.request, "urlopen", return_value=reply):
+                self.assertEqual(module.embed("x", is_query=True), [0.5, 0.25])
+
+    def test_malformed_200_raises_embed_unavailable_without_retry(self):
+        bodies = [b"<html>not json</html>", b'{"data": []}', b'{"error": "nope"}',
+                  b"[1, 2]", b'{"data": [{"vector": []}]}', b"\xff\xfe"]
+        with tempfile.TemporaryDirectory() as td:
+            module = self._module(td)
+            for body in bodies:
+                for is_query in (True, False):
+                    with self.subTest(body=body, is_query=is_query):
+                        urlopen = mock.Mock(return_value=_Reply(body))
+                        with mock.patch.object(module.urllib.request, "urlopen", urlopen), \
+                             mock.patch("time.sleep"):
+                            with self.assertRaises(module.EmbedUnavailable) as caught:
+                                module.embed("x", is_query=is_query)
+                        self.assertNotIsInstance(caught.exception, module.EmbedTooLong)
+                        self.assertIn("unexpected reply", str(caught.exception))
+                        self.assertEqual(urlopen.call_count, 1)
+
+    def test_search_with_malformed_reply_falls_back_to_keyword_results(self):
+        with tempfile.TemporaryDirectory() as td:
+            module = self._module(td)
+            rows = {i: ("n", "/m/n/a.md", "a.md", 3, f"chunk {i} body") for i in (3, 4)}
+            cur = _RecallCursor(True, vec_ids=[1, 2], fts_ids=[3, 4], rows=rows)
+            con = types.SimpleNamespace(cursor=lambda: cur)
+            with mock.patch.object(module, "connect", return_value=(con, cur)), \
+                 mock.patch.object(module.urllib.request, "urlopen",
+                                   return_value=_Reply(b'{"data": []}')), \
+                 contextlib.redirect_stdout(io.StringIO()) as out, \
+                 contextlib.redirect_stderr(io.StringIO()) as err:
+                module.cmd_recall("some query", k=3)
+            self.assertIn("[K] n/a.md:3", out.getvalue())
+            self.assertNotIn("[V", out.getvalue())
+            self.assertIn("falling back to keyword-only", err.getvalue())
+
+
 class _RecallCursor:
     """Minimal cursor for exercising cmd_recall ranking paths. Vector scan
     returns vec_ids in order; FTS MATCH returns fts_ids; row lookups return a
