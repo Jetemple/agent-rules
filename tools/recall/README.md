@@ -227,6 +227,23 @@ skipped; retry with `index --publish` once the embedder is reachable.
 the `.example` templates are tracked. Individual Markdown notes are the source of truth;
 `MEMORY.md` catalog files are skipped because they duplicate those notes and pollute retrieval.
 
+### Query log
+
+Every search is appended as one JSON line to `~/.recall/logs/queries.jsonl` on the machine
+that ran it: time, caller, query, `k`, mode, milliseconds, and each returned hit's
+`path:line` with its vector and keyword rank. The file is created `0600`, is never indexed
+or synced, and rotates to `queries.jsonl.1` at 5 MB. Queries can be personal, so keep the
+folder private. A failed log write prints one line on stderr and never fails the search.
+
+Label the caller with `--caller NAME` or a `RECALL_CALLER` env var set once per agent
+(for example `claude-code`, `codex`, `pi`); unlabelled searches log as `unknown`. The label
+is attribution, not authentication. Set `"query_log": false` in `config.json`, or
+`RECALL_QUERY_LOG=off`, to turn the log off; give either a path to move it.
+
+```bash
+tail -5 ~/.recall/logs/queries.jsonl | python3 -m json.tool --json-lines
+```
+
 ## Agent integration
 
 `recall` is a plain CLI — any agent that can run a shell command can use it, no MCP server.

@@ -62,6 +62,9 @@ class EmbedUnavailable(RuntimeError):
 #                         archives stay out, and exclude_dirs still wins.
 #   embed_url       str   embeddings endpoint (OpenAI-compatible)
 #   embed_model     str   embeddings model id
+#   query_log       str|false  where each search is appended as one JSON line
+#                         (default ~/.recall/logs/queries.jsonl; false turns it off).
+#                         RECALL_QUERY_LOG overrides it ("off" disables).
 CONFIG_PATH = os.path.join(HOME, ".recall", "config.json")
 DEFAULT_SOURCES = [
     ("memory", os.path.join(HOME, "notes", "memory")),
@@ -87,6 +90,19 @@ def _boolean(value, field):
     if normalized in {"0", "false", "no", "off", ""}:
         return False
     raise ValueError(f"{field} must be a boolean value")
+
+def _query_log_path(raw_value):
+    """Resolve the query-log file, or None when logging is switched off."""
+    value = _env("RECALL_QUERY_LOG")
+    if value is None:
+        value = raw_value
+    if value is None:
+        return os.path.join(HOME, ".recall", "logs", "queries.jsonl")
+    if value is False or str(value).strip().lower() in {"0", "false", "no", "off"}:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("query_log must be a file path or false")
+    return _expand(value)
 
 def _string_list(value, default):
     if value is None:
@@ -185,6 +201,7 @@ def load_config():
         "include_dirs": _include_dir_list(raw.get("include_dirs")),
         "embed_url": _env("RECALL_EMBED_URL") or raw.get("embed_url") or "http://localhost:8080/v1/embeddings",
         "embed_model": _env("RECALL_EMBED_MODEL") or raw.get("embed_model") or "ggml-org/embeddinggemma-300M-GGUF:Q8_0",
+        "query_log": _query_log_path(raw.get("query_log")),
     }
 
 # Hard constitution rules: never index these. `_recall` holds the published DB
@@ -211,6 +228,8 @@ EXCLUDE_DIR_PREFIXES = CFG["exclude_dirs"]
 INCLUDE_DIR_PATHS = CFG["include_dirs"]
 EMBED_URL     = CFG["embed_url"]
 MODEL         = CFG["embed_model"]
+QUERY_LOG     = CFG["query_log"]
+QUERY_LOG_MAX_BYTES = 5 * 1024 * 1024   # then the file rotates to queries.jsonl.1
 
 # ---- embedding --------------------------------------------------------------
 def embed(text, is_query, _tries=5):
@@ -617,10 +636,37 @@ def _fts_ids(cur, q, pool):
         print(f"recall: keyword arm unavailable ({e}); semantic-only.", file=sys.stderr)
         return []
 
-def cmd_recall(q, k=5, pool=20, mode=None):
+def _caller_label(caller=None):
+    """Who ran this search: --caller, then RECALL_CALLER, else "unknown".
+    This is attribution for the log, not authentication: any caller can set it."""
+    label = (caller or _env("RECALL_CALLER") or "unknown").strip()
+    return label[:64] or "unknown"
+
+def _log_query(record):
+    """Append one search to the local query log. The log is a debugging aid:
+    any failure here is reported on stderr and never fails the search."""
+    if not QUERY_LOG:
+        return
+    try:
+        os.makedirs(os.path.dirname(QUERY_LOG), exist_ok=True)
+        if os.path.exists(QUERY_LOG) and os.path.getsize(QUERY_LOG) >= QUERY_LOG_MAX_BYTES:
+            os.replace(QUERY_LOG, QUERY_LOG + ".1")
+        fd = os.open(QUERY_LOG, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except OSError as error:
+        print(f"recall: query log unavailable ({error}).", file=sys.stderr)
+
+def cmd_recall(q, k=5, pool=20, mode=None, caller=None):
+    import time
+    started = time.time()
     _require_reader_snapshot()
     con, cur = connect()
     mode = (mode or RETRIEVAL_MODE)
+    record = {
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(started)),
+        "caller": _caller_label(caller), "query": q, "k": k, "mode": mode, "hits": [],
+    }
     # vector ranking: exact brute-force cosine scan (libSQL native fn). If the
     # embedder is unreachable, degrade to keyword-only instead of crashing.
     vec_ids = []
@@ -648,6 +694,8 @@ def cmd_recall(q, k=5, pool=20, mode=None):
         top = vec_ids[:k]
     if not top:
         print("(no matches)")
+        record["ms"] = round((time.time() - started) * 1000)
+        _log_query(record)
         return
     cols = _chunk_select_columns(cur)
     for cid in top:
@@ -657,6 +705,13 @@ def cmd_recall(q, k=5, pool=20, mode=None):
         snippet = textwrap.shorten(txt.replace("\n", " "), width=280, placeholder=" …")
         tag = "V+K" if cid in vec_ids and cid in fts_ids else ("V" if cid in vec_ids else "K")
         print(f"[{tag}] {cite}:{line}\n    {snippet}\n")
+        record["hits"].append({
+            "cite": f"{cite}:{line}", "tag": tag,
+            "vec_rank": vec_ids.index(cid) + 1 if cid in vec_ids else None,
+            "fts_rank": fts_ids.index(cid) + 1 if cid in fts_ids else None,
+        })
+    record["ms"] = round((time.time() - started) * 1000)
+    _log_query(record)
 
 def _display_endpoint(url):
     """Sanitized embedder endpoint for `stats`: scheme://host[:port]/path only.
@@ -699,6 +754,8 @@ def _cli(argv=None):
     ap.add_argument("--publish", action="store_true")
     ap.add_argument("--source", default="cli")
     ap.add_argument("--title")
+    ap.add_argument("--caller",
+                    help="label written to the query log (default: $RECALL_CALLER)")
     ap.add_argument("--stdin", action="store_true",
                     help="read add text from standard input")
     args = ap.parse_args(argv)
@@ -722,7 +779,8 @@ def _cli(argv=None):
     elif args.cmd_or_query == "stats":
         cmd_stats()
     else:
-        cmd_recall(" ".join([args.cmd_or_query, *args.rest]), k=args.k, mode=mode)
+        extra = {"caller": args.caller} if args.caller else {}
+        cmd_recall(" ".join([args.cmd_or_query, *args.rest]), k=args.k, mode=mode, **extra)
 
 
 if __name__ == "__main__":

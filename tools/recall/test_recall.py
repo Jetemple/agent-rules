@@ -594,6 +594,107 @@ class RecallRankingTests(unittest.TestCase):
             self.assertEqual(raised.exception.code, 2)
 
 
+class RecallQueryLogTests(unittest.TestCase):
+    def _module(self, td, config=None, env=None):
+        return load_engine(Path(td), {
+            "sources": [{"label": "notes", "path": "~/notes"}],
+            "retrieval_mode": "hybrid", **(config or {}),
+        }, env)
+
+    def _rows(self, ids):
+        return {i: ("notes", "/machine/notes/folder/a.md", "folder/a.md", 10, f"chunk {i} body")
+                for i in ids}
+
+    def _search(self, module, **kwargs):
+        cur = _RecallCursor(True, vec_ids=[5, 6], fts_ids=[9, 5], rows=self._rows([5, 6, 9]))
+        con = types.SimpleNamespace(cursor=lambda: cur)
+        with mock.patch.object(module, "connect", return_value=(con, cur)), \
+             mock.patch.object(module, "embed", mock.Mock(return_value=[0.0] * 768)), \
+             contextlib.redirect_stdout(io.StringIO()) as out, \
+             contextlib.redirect_stderr(io.StringIO()) as err:
+            module.cmd_recall("where is the lease", k=3, **kwargs)
+        return out.getvalue(), err.getvalue()
+
+    def _lines(self, td):
+        path = Path(td) / ".recall" / "logs" / "queries.jsonl"
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+    def test_search_appends_query_caller_and_ranked_hits(self):
+        with tempfile.TemporaryDirectory() as td:
+            module = self._module(td)
+            self._search(module, caller="pi")
+            self._search(module, caller="pi")
+            first, second = self._lines(td)
+            self.assertEqual(first["caller"], "pi")
+            self.assertEqual(first["query"], "where is the lease")
+            self.assertEqual((first["k"], first["mode"]), (3, "hybrid"))
+            self.assertEqual(first["hits"][0],
+                             {"cite": "notes/folder/a.md:10", "tag": "V+K",
+                              "vec_rank": 1, "fts_rank": 2})
+            self.assertEqual(len(first["hits"]), 3)
+            self.assertIsInstance(first["ms"], int)
+            self.assertEqual(second["query"], first["query"])
+
+    def test_log_file_is_private_to_the_owner(self):
+        with tempfile.TemporaryDirectory() as td:
+            module = self._module(td)
+            self._search(module)
+            mode = (Path(td) / ".recall" / "logs" / "queries.jsonl").stat().st_mode & 0o777
+            self.assertEqual(mode, 0o600)
+
+    def test_caller_comes_from_env_then_defaults_to_unknown(self):
+        with tempfile.TemporaryDirectory() as td:
+            module = self._module(td)
+            with mock.patch.dict(os.environ, {"RECALL_CALLER": "lenny-attach"}):
+                self._search(module)
+                self._search(module, caller="flag-wins")
+            with mock.patch.dict(os.environ, {}, clear=True):
+                self._search(module)
+            self.assertEqual([r["caller"] for r in self._lines(td)],
+                             ["lenny-attach", "flag-wins", "unknown"])
+
+    def test_no_match_search_is_still_logged(self):
+        with tempfile.TemporaryDirectory() as td:
+            module = self._module(td)
+            cur = _RecallCursor(True, vec_ids=[], fts_ids=[], rows={})
+            _run_recall(module, cur, embed_ok=False)
+            (record,) = self._lines(td)
+            self.assertEqual(record["hits"], [])
+
+    def test_query_log_false_writes_nothing(self):
+        with tempfile.TemporaryDirectory() as td:
+            module = self._module(td, {"query_log": False})
+            self._search(module)
+            self.assertFalse((Path(td) / ".recall" / "logs" / "queries.jsonl").exists())
+
+    def test_env_can_switch_the_log_off_or_move_it(self):
+        with tempfile.TemporaryDirectory() as td:
+            off = self._module(td, env={"RECALL_QUERY_LOG": "off"})
+            self.assertIsNone(off.QUERY_LOG)
+            moved = self._module(td, env={"RECALL_QUERY_LOG": str(Path(td) / "q.jsonl")})
+            self._search(moved)
+            self.assertTrue((Path(td) / "q.jsonl").exists())
+
+    def test_unwritable_log_never_breaks_the_search(self):
+        with tempfile.TemporaryDirectory() as td:
+            blocker = Path(td) / "not-a-dir"
+            blocker.write_text("x", encoding="utf-8")
+            module = self._module(td, {"query_log": str(blocker / "queries.jsonl")})
+            out, err = self._search(module)
+            self.assertIn("notes/folder/a.md:10", out)
+            self.assertIn("query log unavailable", err)
+
+    def test_full_log_rotates_to_one_backup(self):
+        with tempfile.TemporaryDirectory() as td:
+            module = self._module(td)
+            module.QUERY_LOG_MAX_BYTES = 1
+            self._search(module, caller="first")
+            self._search(module, caller="second")
+            backup = Path(td) / ".recall" / "logs" / "queries.jsonl.1"
+            self.assertEqual(json.loads(backup.read_text(encoding="utf-8"))["caller"], "first")
+            self.assertEqual([r["caller"] for r in self._lines(td)], ["second"])
+
+
 class RecallAddTests(unittest.TestCase):
     def setUp(self):
         # cmd_add prints the created path to stdout by design; keep it out of the
@@ -774,6 +875,13 @@ class RecallDispatchTests(unittest.TestCase):
             with mock.patch.object(module, "cmd_recall") as rec:
                 module._cli(["what", "is", "this", "--vector"])
             rec.assert_called_once_with("what is this", k=5, mode="vector")
+
+    def test_caller_flag_reaches_cmd_recall(self):
+        with tempfile.TemporaryDirectory() as td:
+            module = self._module(td)
+            with mock.patch.object(module, "cmd_recall") as rec:
+                module._cli(["what", "is", "this", "--caller", "codex"])
+            rec.assert_called_once_with("what is this", k=5, mode=None, caller="codex")
 
     def test_vector_and_hybrid_together_exit_two(self):
         with tempfile.TemporaryDirectory() as td:
