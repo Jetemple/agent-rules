@@ -32,10 +32,18 @@ HOME      = os.path.expanduser("~")
 DIM       = 768
 CHUNK_MAX = 1100          # chars per chunk (soft)
 RRF_K     = 60            # reciprocal-rank-fusion constant
+SPLIT_FLOOR = 200         # chars; a rejected piece this short is not split further
+# What the embedding server says when one input is over its token limit. Some
+# llama.cpp builds send this with HTTP 500, so the status code cannot be trusted.
+TOO_LONG_MARKERS = (b"too large to process", b"context size", b"context length")
 
 
 class EmbedUnavailable(RuntimeError):
     """The local embedding service could not complete a request."""
+
+
+class EmbedTooLong(EmbedUnavailable):
+    """The embedding service refused one input as over its token limit."""
 
 
 # Corpus + DB config is loaded at runtime, never hardcoded, so this file can be
@@ -244,10 +252,16 @@ def embed(text, is_query, _tries=5):
             with urllib.request.urlopen(req, timeout=120) as r:
                 return json.load(r)["data"][0]["embedding"]
         except (urllib.error.URLError, ConnectionError, OSError) as e:
-            if isinstance(e, urllib.error.HTTPError) and 400 <= e.code < 500:
-                # permanent client error (bad model name / bad request): no retry
-                raise EmbedUnavailable(
-                    f"embedder rejected request ({e.code}): {e.read(200)!r}") from e
+            if isinstance(e, urllib.error.HTTPError):
+                detail = e.read(300)
+                if any(marker in detail.lower() for marker in TOO_LONG_MARKERS):
+                    # permanent for this text whatever the status code: no retry
+                    raise EmbedTooLong(
+                        f"embedder rejected input as too long ({e.code}): {detail!r}") from e
+                if 400 <= e.code < 500:
+                    # permanent client error (bad model name / bad request): no retry
+                    raise EmbedUnavailable(
+                        f"embedder rejected request ({e.code}): {detail!r}") from e
             if attempt == _tries - 1:
                 raise EmbedUnavailable(str(e)) from e
             import time
@@ -424,8 +438,54 @@ def _citation(source, path, rel):
     return f"{source}/{rel}" if rel else os.path.relpath(path, HOME)
 
 
+def _split_near_middle(text):
+    """Cut text in two at the line end nearest the middle, else the nearest
+    space, else the exact middle. Only a cut in the middle half is accepted, so
+    neither part is tiny."""
+    mid = len(text) // 2
+    for sep in ("\n", " "):
+        cuts = [i for i in (text.rfind(sep, 0, mid + 1), text.find(sep, mid))
+                if len(text) // 4 <= i <= len(text) * 3 // 4]
+        if cuts:
+            cut = min(cuts, key=lambda i: abs(i - mid))
+            return text[:cut], text[cut + 1:]
+    return text[:mid], text[mid:]
+
+
+def _embed_pieces(body):
+    """Embed one chunk. If the embedder says it is too long, halve it and embed
+    the halves instead. Returns a list of (text, vector). Raises EmbedTooLong
+    only when a piece at or under SPLIT_FLOOR chars is still refused."""
+    try:
+        return [(body, embed(body, is_query=False))]
+    except EmbedTooLong:
+        if len(body) <= SPLIT_FLOOR:
+            raise
+    pieces = []
+    for half in _split_near_middle(body):
+        half = half.strip()
+        if half:
+            pieces.extend(_embed_pieces(half))
+    return pieces
+
+
 def _index_one_file(cur, source, root, path, raw, h):
-    """(Re)embed a single changed file. Returns the number of chunks embedded."""
+    """(Re)embed a single changed file. Returns the number of chunks embedded,
+    or None when the file was skipped because the embedder refused part of it
+    even after splitting. A skipped file keeps the rows it had before."""
+    cur.execute("SAVEPOINT index_file")
+    try:
+        n_chunks = _replace_file_rows(cur, source, root, path, raw, h)
+    except EmbedTooLong as e:
+        cur.execute("ROLLBACK TO index_file")
+        cur.execute("RELEASE index_file")
+        print(f"  SKIPPED {os.path.relpath(path, HOME)}: {e}", file=sys.stderr)
+        return None
+    cur.execute("RELEASE index_file")
+    return n_chunks
+
+
+def _replace_file_rows(cur, source, root, path, raw, h):
     rel = os.path.relpath(path, root)
     cur.execute("SELECT id FROM chunks WHERE path=?", (path,))
     for (cid,) in cur.fetchall():
@@ -433,13 +493,14 @@ def _index_one_file(cur, source, root, path, raw, h):
     cur.execute("DELETE FROM chunks WHERE path=?", (path,))
     n_chunks = 0
     for start, body in chunk_md(raw):
-        v = embed(body, is_query=False)
-        cur.execute(
-            "INSERT INTO chunks(source,path,rel,line,txt,emb) VALUES (?,?,?,?,?,vector32(?))",
-            (source, path, rel, start, body, str(v)))
-        cid = cur.lastrowid
-        cur.execute("INSERT INTO fts(rowid,txt) VALUES (?,?)", (cid, body))
-        n_chunks += 1
+        # pieces of a split chunk all cite the chunk's start line
+        for piece, v in _embed_pieces(body):
+            cur.execute(
+                "INSERT INTO chunks(source,path,rel,line,txt,emb) VALUES (?,?,?,?,?,vector32(?))",
+                (source, path, rel, start, piece, str(v)))
+            cid = cur.lastrowid
+            cur.execute("INSERT INTO fts(rowid,txt) VALUES (?,?)", (cid, piece))
+            n_chunks += 1
     cur.execute("INSERT OR REPLACE INTO files(path,hash) VALUES (?,?)", (path, h))
     return n_chunks
 
@@ -449,7 +510,7 @@ def _index_all_files(con, cur, commit_each):
     Returns the count of changed files. When commit_each is true an incremental
     run may commit after each changed file; a rebuild passes false so the caller
     owns one atomic transaction."""
-    seen, changed, n_chunks = set(), 0, 0
+    seen, changed, n_chunks, skipped = set(), 0, 0, 0
     # Adding `rel` to an older database leaves existing rows null. Backfill those
     # paths during an ordinary incremental run; no expensive re-embedding is
     # needed, and counting the metadata update ensures `index --publish` ships it.
@@ -473,8 +534,12 @@ def _index_all_files(con, cur, commit_each):
                 print(f"  upgraded path metadata for {os.path.relpath(path, HOME)}",
                       file=sys.stderr)
             continue                       # unchanged -> skip embedding
+        n_file = _index_one_file(cur, source, root, path, raw, h)
+        if n_file is None:
+            skipped += 1               # warned above; retried on the next run
+            continue
         changed += 1
-        n_chunks += _index_one_file(cur, source, root, path, raw, h)
+        n_chunks += n_file
         if commit_each:
             con.commit()
         print(f"  indexed {os.path.relpath(path, HOME)}", file=sys.stderr)
@@ -493,6 +558,9 @@ def _index_all_files(con, cur, commit_each):
                 con.commit()
             print(f"  removed {os.path.relpath(p, HOME)}", file=sys.stderr)
     print(f"done. {changed} files changed, {n_chunks} chunks (re)embedded.", file=sys.stderr)
+    if skipped:
+        print(f"WARNING: {skipped} files skipped; the embedder refused part of each.",
+              file=sys.stderr)
     return changed
 
 

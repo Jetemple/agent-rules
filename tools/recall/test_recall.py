@@ -11,6 +11,7 @@ import sys
 import tempfile
 import types
 import unittest
+import urllib.error
 import uuid
 from unittest import mock
 
@@ -453,6 +454,140 @@ class RecallDbTests(unittest.TestCase):
             # the only commit is connect()'s schema setup; the rebuild data
             # transaction is rolled back, never committed
             self.assertEqual(fake.last.committed, 1)
+
+
+def _http_error(code, body):
+    return urllib.error.HTTPError("http://embed", code, "error", {}, io.BytesIO(body))
+
+
+TOO_LONG_BODY = (b'{"error":{"code":500,"message":"input (4893 tokens) is too large '
+                 b'to process. increase the physical batch size (current batch size: 2048)"}}')
+
+
+class RecallOversizeChunkTests(unittest.TestCase):
+    """A chunk over the embedder's token limit is split, not fatal."""
+
+    def _index_db(self):
+        con = sqlite3.connect(":memory:")
+        con.create_function("vector32", 1, lambda text: text)
+        cur = con.cursor()
+        cur.execute("CREATE TABLE chunks(id INTEGER PRIMARY KEY, source, path, rel, line, txt, emb)")
+        cur.execute("CREATE TABLE files(path PRIMARY KEY, hash)")
+        cur.execute("CREATE TABLE fts(txt)")
+        return con, cur
+
+    def _engine_with_root(self, td):
+        root = Path(td) / "n"
+        root.mkdir()
+        module = load_engine(Path(td), {"sources": [{"label": "n", "path": str(root)}]})
+        return module, root
+
+    @staticmethod
+    def _embed_up_to(module, limit):
+        """A fake embedder that refuses any text longer than `limit` chars."""
+        def fake(text, is_query):
+            if len(text) > limit:
+                raise module.EmbedTooLong(f"{len(text)} chars")
+            return [0.0] * 768
+        return fake
+
+    def test_embed_does_not_retry_a_too_long_rejection_sent_as_500(self):
+        with tempfile.TemporaryDirectory() as td:
+            module = load_engine(Path(td), {"sources": [{"label": "n", "path": "~/n"}]})
+            urlopen = mock.Mock(side_effect=_http_error(500, TOO_LONG_BODY))
+            with mock.patch.object(module.urllib.request, "urlopen", urlopen):
+                with self.assertRaises(module.EmbedTooLong):
+                    module.embed("x", is_query=False)
+            self.assertEqual(urlopen.call_count, 1)
+
+    def test_embed_still_retries_an_ordinary_500(self):
+        with tempfile.TemporaryDirectory() as td:
+            module = load_engine(Path(td), {"sources": [{"label": "n", "path": "~/n"}]})
+            urlopen = mock.Mock(side_effect=lambda *a, **k: (_ for _ in ()).throw(
+                _http_error(500, b"model is loading")))
+            with mock.patch.object(module.urllib.request, "urlopen", urlopen), \
+                 mock.patch("time.sleep"):
+                with self.assertRaises(module.EmbedUnavailable) as caught:
+                    module.embed("x", is_query=False, _tries=3)
+            self.assertNotIsInstance(caught.exception, module.EmbedTooLong)
+            self.assertEqual(urlopen.call_count, 3)
+
+    def test_split_prefers_line_end_then_space_then_middle(self):
+        with tempfile.TemporaryDirectory() as td:
+            module = load_engine(Path(td), {"sources": [{"label": "n", "path": "~/n"}]})
+            self.assertEqual(module._split_near_middle("aaaa bbb\ncccc dddd"),
+                             ("aaaa bbb", "cccc dddd"))
+            self.assertEqual(module._split_near_middle("aaaa bbbb cccc"),
+                             ("aaaa bbbb", "cccc"))
+            self.assertEqual(module._split_near_middle("abcdefgh"), ("abcd", "efgh"))
+            # a line end right at the edge is ignored so neither part is tiny
+            self.assertEqual(module._split_near_middle("a\nbbbbbbbb cccccccc"),
+                             ("a\nbbbbbbbb", "cccccccc"))
+
+    def test_one_long_line_is_indexed_whole_in_pieces(self):
+        with tempfile.TemporaryDirectory() as td:
+            module, root = self._engine_with_root(td)
+            words = " ".join(f"word{i:04d}" for i in range(600))   # one 5,399-char line
+            (root / "long.md").write_text("intro\n" + words, encoding="utf-8")
+            con, cur = self._index_db()
+            with mock.patch.object(module, "embed", self._embed_up_to(module, 1000)):
+                changed = module._index_all_files(con, cur, commit_each=True)
+
+            self.assertEqual(changed, 1)
+            rows = cur.execute("SELECT line, txt FROM chunks ORDER BY id").fetchall()
+            self.assertGreater(len(rows), 1)
+            self.assertTrue(all(len(txt) <= 1000 for _, txt in rows))
+            self.assertEqual({line for line, _ in rows}, {1})
+            self.assertEqual(" ".join(txt for _, txt in rows).split(),
+                             ["intro"] + words.split())
+            self.assertEqual(cur.execute("SELECT COUNT(*) FROM fts").fetchone()[0], len(rows))
+            self.assertEqual(cur.execute("SELECT COUNT(*) FROM files").fetchone()[0], 1)
+            con.close()
+
+    def test_file_refused_even_when_split_is_skipped_and_keeps_old_rows(self):
+        with tempfile.TemporaryDirectory() as td:
+            module, root = self._engine_with_root(td)
+            bad, good = root / "bad.md", root / "good.md"
+            bad.write_text("fine first part\n" + "x" * 5000, encoding="utf-8")
+            good.write_text("good body", encoding="utf-8")
+            con, cur = self._index_db()
+            cur.execute("INSERT INTO chunks VALUES (1, 'n', ?, 'bad.md', 1, 'old text', '[]')",
+                        (str(bad),))
+            cur.execute("INSERT INTO fts(rowid, txt) VALUES (1, 'old text')")
+            cur.execute("INSERT INTO files VALUES (?, 'old-hash')", (str(bad),))
+            con.commit()
+
+            stderr = io.StringIO()
+            with mock.patch.object(module, "embed", self._embed_up_to(module, 50)), \
+                 contextlib.redirect_stderr(stderr):
+                changed = module._index_all_files(con, cur, commit_each=True)
+
+            self.assertEqual(changed, 1)                      # only good.md
+            self.assertEqual(
+                cur.execute("SELECT txt FROM chunks WHERE path=?", (str(bad),)).fetchall(),
+                [("old text",)])
+            self.assertEqual(
+                cur.execute("SELECT hash FROM files WHERE path=?", (str(bad),)).fetchone()[0],
+                "old-hash")
+            self.assertEqual(
+                cur.execute("SELECT txt FROM chunks WHERE path=?", (str(good),)).fetchall(),
+                [("good body",)])
+            self.assertEqual(cur.execute("SELECT COUNT(*) FROM fts").fetchone()[0], 2)
+            self.assertIn("SKIPPED", stderr.getvalue())
+            self.assertIn("1 files skipped", stderr.getvalue())
+            con.close()
+
+    def test_embedder_down_still_aborts_the_run(self):
+        with tempfile.TemporaryDirectory() as td:
+            module, root = self._engine_with_root(td)
+            (root / "a.md").write_text("body", encoding="utf-8")
+            con, cur = self._index_db()
+            down = mock.Mock(side_effect=module.EmbedUnavailable("connection refused"))
+            with mock.patch.object(module, "embed", down):
+                with self.assertRaises(module.EmbedUnavailable):
+                    module._index_all_files(con, cur, commit_each=True)
+            self.assertEqual(down.call_count, 1)
+            con.close()
 
 
 class _RecallCursor:
