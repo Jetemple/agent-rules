@@ -929,6 +929,91 @@ class RecallQueryLogTests(unittest.TestCase):
             self.assertEqual([r["caller"] for r in self._lines(td)], ["second"])
 
 
+class RecallSnippetTests(unittest.TestCase):
+    """The printed snippet shows the part of the chunk that matched the query."""
+
+    @staticmethod
+    def _head(txt):
+        # what cmd_recall printed before snippets followed the match
+        import textwrap
+        return textwrap.shorten(txt.replace("\n", " "), width=280, placeholder=" …")
+
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.module = load_engine(Path(self._td.name), {"sources": [{"label": "n", "path": "~/n"}]})
+        filler = " ".join(f"filler{i:03d}" for i in range(120))      # ~1,100 chars
+        self.long = filler + "\nthe lease renewal is due in March.\n" + "end words " * 5
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    def test_match_near_the_end_of_a_long_chunk_is_shown(self):
+        snippet = self.module._snippet(self.long, "when is the lease due")
+        self.assertIn("lease renewal is due in March.", snippet)
+        self.assertTrue(snippet.startswith("… "))
+        self.assertNotIn("lease", self._head(self.long))
+        self.assertLessEqual(len(snippet), 280)
+
+    def test_no_match_gives_the_head_exactly(self):
+        self.assertEqual(self.module._snippet(self.long, "zebra giraffe"), self._head(self.long))
+        self.assertEqual(self.module._snippet(self.long, ""), self._head(self.long))
+
+    def test_match_in_the_head_gives_the_head_exactly(self):
+        # filler005 is in the head; the later "lease" must not move the window
+        self.assertEqual(self.module._snippet(self.long, "lease filler005"), self._head(self.long))
+
+    def test_short_chunk_is_printed_whole_as_before(self):
+        txt = "a short\nnote about the lease"
+        self.assertEqual(self.module._snippet(txt, "lease"), self._head(txt))
+
+    def test_width_is_respected_for_every_anchor_position(self):
+        words = [f"w{i:04d}" for i in range(400)]
+        txt = " ".join(words)
+        for target in words[::7]:
+            for width in (280, 120):
+                snippet = self.module._snippet(txt, target, width=width)
+                with self.subTest(target=target, width=width):
+                    self.assertLessEqual(len(snippet), width)
+                    self.assertIn(target, snippet.split())
+
+    def test_window_starts_on_a_word_boundary_and_marks_both_cuts(self):
+        txt = " ".join(f"alpha{i:03d}" for i in range(80)) + " needle " + \
+              " ".join(f"omega{i:03d}" for i in range(80))
+        snippet = self.module._snippet(txt, "needle")
+        self.assertTrue(snippet.startswith("… alpha"))
+        self.assertTrue(snippet.endswith(" …"))
+        self.assertIn(snippet[2:-2], txt)            # whole words, in order
+
+    def test_common_words_are_not_used_as_the_anchor(self):
+        # "the" occurs in the head; the anchor should be "lease" further on
+        txt = "the " + self.long
+        self.assertIn("lease renewal", self.module._snippet(txt, "the lease"))
+
+    def test_falls_back_to_a_common_word_when_nothing_else_occurs(self):
+        snippet = self.module._snippet(self.long, "the zebra")
+        self.assertIn("the lease", snippet)
+
+    def test_anchor_is_a_whole_word_and_case_insensitive(self):
+        txt = " ".join(f"filler{i:03d}" for i in range(60)) + " release notes " + \
+              " ".join(f"pad{i:03d}" for i in range(60)) + " The LEASE ends."
+        snippet = self.module._snippet(txt, "lease")
+        self.assertIn("The LEASE ends.", snippet)
+        self.assertNotIn("release", snippet)
+
+    def test_cmd_recall_prints_the_centred_snippet_and_keeps_the_hit_line(self):
+        rows = {1: ("n", "/m/n/a.md", "a.md", 7, self.long)}
+        cur = _RecallCursor(True, vec_ids=[1], fts_ids=[1], rows=rows)
+        con = types.SimpleNamespace(cursor=lambda: cur)
+        with mock.patch.object(self.module, "connect", return_value=(con, cur)), \
+             mock.patch.object(self.module, "embed", mock.Mock(return_value=[0.0] * 768)), \
+             contextlib.redirect_stdout(io.StringIO()) as out:
+            self.module.cmd_recall("when is the lease due", k=1)
+        lines = out.getvalue().splitlines()
+        self.assertEqual(lines[0], "[V+K] n/a.md:7")
+        self.assertTrue(lines[1].startswith("    … "))
+        self.assertIn("lease renewal", lines[1])
+
+
 class RecallAddTests(unittest.TestCase):
     def setUp(self):
         # cmd_add prints the created path to stdout by design; keep it out of the

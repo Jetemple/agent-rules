@@ -21,7 +21,7 @@ Usage:
   recall.py stats
 Both Codex and Claude just shell out:  recall.py "how do I rebuild the index"
 """
-import os, sys, json, hashlib, urllib.request, urllib.error, argparse, textwrap, sqlite3
+import os, re, sys, json, hashlib, urllib.request, urllib.error, argparse, textwrap, sqlite3
 from urllib.parse import quote, urlsplit
 
 # ---- config -----------------------------------------------------------------
@@ -689,11 +689,62 @@ def cmd_add(text, source="cli", title=None, publish=False):
     print(fp)                                 # stdout: the path, for callers/agents
     return fp
 
+def _query_tokens(q):
+    """The alphanumeric words of a query that the keyword arm searches for."""
+    toks = ["".join(c for c in t if c.isalnum()) for t in q.split()]
+    return [t for t in toks if len(t) > 1]
+
 def fts_query(q):
     # safe FTS5: quote each alnum token, OR them
-    toks = ["".join(c for c in t if c.isalnum()) for t in q.split()]
-    toks = [t for t in toks if len(t) > 1]
-    return " OR ".join(f'"{t}"' for t in toks) or '""'
+    return " OR ".join(f'"{t}"' for t in _query_tokens(q)) or '""'
+
+# Words too common to be a useful snippet anchor. Used only for display.
+SNIPPET_STOPWORDS = frozenset("""
+    about after all also an and any are as at be been but by can could did do does
+    for from had has have how if in into is it its me my no not of on or our should
+    so than that the their them then there these they this to us was we were what
+    when where which who why will with would you your
+""".split())
+
+def _first_match(flat, tokens):
+    """(start, length) of the earliest whole-word, case-insensitive occurrence of
+    any token in flat, or None."""
+    found = []
+    for tok in tokens:
+        # whole word: not touching another letter or digit on either side
+        m = re.search(rf"(?<![^\W_]){re.escape(tok)}(?![^\W_])", flat, re.IGNORECASE)
+        if m:
+            found.append((m.start(), len(m.group())))
+    return min(found) if found else None
+
+def _snippet(txt, query, width=280):
+    """The chunk as one display line: its head, as before, unless the first query
+    word it contains lies past the head; then a window of about `width` chars that
+    shows that word, with … where text is cut."""
+    head = textwrap.shorten(txt.replace("\n", " "), width=width, placeholder=" …")
+    flat = " ".join(txt.split())          # the same whitespace folding as shorten
+    if len(flat) <= width:
+        return head                       # the whole chunk is already shown
+    tokens = _query_tokens(query)
+    content = [t for t in tokens if t.lower() not in SNIPPET_STOPWORDS]
+    found = _first_match(flat, content) or _first_match(flat, tokens)
+    if found is None:
+        return head
+    pos, length = found
+    if pos + length <= len(head) - len(" …"):
+        return head                       # the match is inside the head
+    # start a quarter-width before the match, or earlier near the end so the
+    # window stays full, then move forward to the next word start
+    start = max(0, min(pos - width // 4, len(flat) - (width - 2)))
+    if start > 0:
+        space = flat.find(" ", start - 1, pos)
+        start = space + 1 if space != -1 else pos
+    prefix = "… " if start else ""
+    window = prefix + textwrap.shorten(flat[start:], width=width - len(prefix),
+                                       placeholder=" …")
+    if flat[pos:pos + length] not in window:
+        return head                       # a word too long to fit around the match
+    return window
 
 def _fts_ids(cur, q, pool):
     """Keyword recall that survives a damaged FTS5 rank: try ranked, then
@@ -784,7 +835,7 @@ def cmd_recall(q, k=5, pool=20, mode=None, caller=None):
         cur.execute(f"SELECT {cols} FROM chunks WHERE id=?", (cid,))
         source, path, rel, line, txt = cur.fetchall()[0]
         cite = _citation(source, path, rel)
-        snippet = textwrap.shorten(txt.replace("\n", " "), width=280, placeholder=" …")
+        snippet = _snippet(txt, q)
         tag = "V+K" if cid in vec_ids and cid in fts_ids else ("V" if cid in vec_ids else "K")
         print(f"[{tag}] {cite}:{line}\n    {snippet}\n")
         record["hits"].append({
