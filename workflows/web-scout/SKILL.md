@@ -1,6 +1,6 @@
 ---
 name: web-scout
-description: Use when the user asks to scrape, sweep, or research the web across sources (X/Twitter, YouTube, Hacker News, Reddit, or others) and then do something with what is found (summarize, compare, find opinions, collect links, spot trends). Trigger phrases include "scrape the web for", "spin up agents and search X/Reddit/HN", "what are people saying about", "use ff to find". Also "set up web-scout" / "/web-scout setup" to pick and check sources. Browser sources (X, Reddit, custom sites) require the `ff` CLI (firefox-agent-bridge), which drives the user's logged-in Firefox.
+description: Use when the user asks to find a specific tweet or X post, or to scrape, sweep, or research the web across sources (X/Twitter, YouTube, Hacker News, Reddit, or others) and then do something with what is found (summarize, compare, find opinions, collect links, spot trends). Trigger phrases include "find this tweet", "scrape the web for", "spin up agents and search X/Reddit/HN", "what are people saying about", "use ff to find". Also "set up web-scout" / "/web-scout setup" to pick and check sources. Browser sources (X, Reddit, custom sites) require the `ff` CLI (firefox-agent-bridge), which drives the user's logged-in Firefox.
 argument-hint: "<task> [sources] [limit] [since] | setup"
 ---
 
@@ -9,6 +9,13 @@ argument-hint: "<task> [sources] [limit] [since] | setup"
 Find what the web says about a task across several sources, then do the task with it.
 
 ## 0. Requirements and setup
+
+**Choose the first route before searching.** Respect the user's current tool and source limits first. If they request `ff` or their signed-in Firefox, use `ff` first.
+
+- **Find a specific tweet or X post:** Read the local config below before any web search. If `ff_first_for_tweets` is boolean `true` and `x` is enabled, search X directly with `ff` first, read-only, without asking again. Start at `https://x.com/search?q=<url-encoded clues>&src=typed_query` using the tab rules in step 4. Stop on a verified match. This opt-in does not cover sweeps, other sites, or general research.
+- **Without that opt-in:** For a specific tweet, start with public search unless the user requested Firefox. Ask before using `ff` if public results fall short.
+
+If `ff` is the first route and is unavailable or fails, report the blocker before switching routes.
 
 **Consent.** This skill drives the user's signed-in browser, which core rules make opt-in. Invoking it by name (`/web-scout`), or asking to scrape or sweep sites, or to use `ff` or the browser, is that explicit request. If a general research question matched this skill without asking for any of that, ask once before opening a browser tab: "This would use your signed-in Firefox for X/Reddit. OK?" If the answer is no, run only the browserless sources (Hacker News, YouTube, open web).
 
@@ -25,13 +32,14 @@ If `ff` is missing, skip the browser sources, tell the user to install firefox-a
 ```json
 {
   "sources": ["x", "youtube", "hn", "reddit"],
+  "ff_first_for_tweets": false,
   "custom": [{"name": "lobsters", "search_url": "https://lobste.rs/search?q={query}"}],
   "limit": 20,
   "since_days": 30
 }
 ```
 
-Built-in ids are `x`, `youtube`, `hn` and `reddit`. A `custom` source is any site with a search URL; `{query}` is replaced with the url-encoded query and the page is read with `ff`. If the file is absent, use the defaults shown, without `custom`.
+Built-in ids are `x`, `youtube`, `hn` and `reddit`. A `custom` source is any site with a search URL; `{query}` is replaced with the url-encoded query and the page is read with `ff`. If the file is absent, use the defaults shown, without `custom`. `ff_first_for_tweets` defaults to false. Enable it only with explicit approval and preserve it during setup.
 
 **Setup** (`/web-scout setup`, or "set up web-scout"). Run this instead of a search:
 

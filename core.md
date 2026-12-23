@@ -42,7 +42,10 @@ machines. Tool-specific or personal detail lives in each tool's own file, not he
   automation merely because it is available. Prefer local files, CLI tools, existing context,
   direct APIs, and non-automated web research. Use browser automation only when the user
   explicitly requests browser interaction or browser-only state or functionality is necessary
-  and cannot reasonably be obtained another way. If unclear, ask first.
+  and cannot reasonably be obtained another way. For a specific tweet lookup, check Web Scout's
+  local `ff_first_for_tweets` setting before searching. An explicit `true` is standing consent
+  to search X read-only with `ff` for that task only. Current user restrictions take priority.
+  If unclear, ask first.
 - **Driving the user's own signed-in browser.** Other agents may be using it at the same time.
   Work only in a tab you opened under a name unique to you, and target that tab on every call;
   never act on a shared default tab or the tab the user is viewing. Never switch or focus the
