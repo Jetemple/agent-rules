@@ -5,8 +5,8 @@ OpenCode, and similar) — dogfooded configs, rules, and workflows kept in sync 
 
 It works as a **config hub**: `core.md` holds the shared, tool-agnostic rules; `map` says
 where each tool reads its global instructions; `setup/install.sh` wires each installed
-tool's load-point back at the hub. Edit the hub once, every agent gets it. A new machine is
-`git clone` + `./setup/install.sh`.
+tool's load-point back at the hub. On a new or existing machine, run the setup wizard once
+or apply a saved profile from your own bootstrap script.
 
 ## What's here
 
@@ -23,8 +23,9 @@ tool's load-point back at the hub. Edit the hub once, every agent gets it. A new
 
 ## Quick start
 
-Prerequisites: Homebrew and Python 3.13 (`brew install python@3.13`; 3.14 lacks a prebuilt
-`libsql` wheel). `tools/recall` also needs llama.cpp; see its README.
+The rules installer uses Bash, Git, and standard command-line utilities. Install and initialize
+whichever agent CLIs you want first. The installer doesn't install or authenticate them.
+Optional Recall has separate Python and llama.cpp requirements; see its [setup guide](tools/recall/README.md#setup).
 
 Clone into a dot folder (e.g. `~/.agent-rules`), not a project folder — every tool's global
 load-point points back at this checkout.
@@ -32,12 +33,61 @@ load-point points back at this checkout.
 ```sh
 git clone git@github.com:Jetemple/agent-rules.git ~/.agent-rules   # or HTTPS
 cd ~/.agent-rules
-./setup/install.sh --dry-run    # preview
-./setup/install.sh              # create links
-./setup/doctor.sh               # verify
+./setup/install.sh --configure  # choose settings, preview, then confirm
+profile="${XDG_CONFIG_HOME:-$HOME/.config}/agent-rules/profile.conf"
+./setup/doctor.sh --profile "$profile"
 ```
 
-`install.sh` is idempotent and never overwrites a real (non-symlink) file. It:
+### Profiles and scripted setup
+
+Start with **Work**, **Personal**, **Headless**, or **Custom**, then edit any choice. Work,
+Headless, and Custom start with optional features off; Personal offers to seed Recall's files,
+not to configure Recall or open a vault. All start with the `NEEDS:` footer only when the user
+needs to act. Presets are defaults, not security boundaries. Keep private rules, skills, and
+credentials in the appropriate environment; one active profile manages each home directory.
+
+Use the wizard again to revise its saved profile, or give any bootstrap script an explicit
+profile file. There are no prompts in the scripted path:
+
+```sh
+./setup/install.sh --profile "$profile" --dry-run
+./setup/install.sh --profile "$profile"
+./setup/doctor.sh --profile "$profile"
+```
+
+The wizard saves selections outside the repo after applying successfully. Scripted installs
+leave the input file unchanged; keep it if you want to replay or verify it later. The format is
+versioned plain text, not shell code. Example for a headless box after opting into cleanup:
+
+```ini
+version=1
+herdr_launch=off
+herdr_cleanup=on
+needs_footer=needed
+recall=off
+```
+
+- `herdr_launch` allows the named Herdr child launch only after you ask for Herdr subagents.
+  `herdr_cleanup` covers only children the agent started and whose results it accepted. Neither
+  switch installs Herdr, and cleanup alone grants no launch permission.
+- `needs_footer` is `always`, `needed`, or `off`. For existing unprofiled installs, the core
+  retains its existing default.
+- `recall` controls **seeding** (`on` or `off`), not access or uninstallation. `off` leaves any
+  existing Recall files alone. Don't use profiles to switch between work and personal memory
+  in the same home.
+
+The profile renderer writes `generated-rules.md` alongside the wizard's saved profile. It
+updates known hub symlinks, the exact hub import in Claude's personal file, and the Codex managed
+block; other personal content is preserved. The preview refuses conflicts instead of replacing
+unrelated links or rules. For a Claude overlay created by hand, add the canonical `core.md`
+import shown below before migrating. After applying a profile, pass it again to install or
+verify; unprofiled commands won't silently revert your selection. Open a new agent session
+for the updated instructions to load.
+
+### Legacy install and shared wiring
+
+On an unprofiled machine, `./setup/install.sh --dry-run`, `./setup/install.sh`, and
+`./setup/doctor.sh` still work without a profile. Both modes use the shared registries:
 
 1. Wires each *installed* tool's load-point from `map` (tools without a config dir are skipped).
 2. Links every skill in `workflow-map` into each listed catalog (`agents`, `codex`, `claude`).
@@ -45,7 +95,8 @@ cd ~/.agent-rules
 3. Links runtime-specific prompt templates from `prompt-map` (Pi's `/goal`, for now) into the
    runtime's prompt dir (`pi` → `~/.pi/agent/prompts`). A byte-identical real file is adopted;
    a differing one is left alone and reported.
-4. Creates a core-only `~/.claude/AGENTS.md` stub if absent and links `~/.claude/CLAUDE.md` to it.
+4. Creates a `~/.claude/AGENTS.md` stub with a hub import if absent. It doesn't create or
+   remove `~/.claude/CLAUDE.md`.
 5. Installs the privacy-guard pre-commit hook. An executable
    `~/.config/agent-rules/pre-commit-extra` may add private checks; it runs before, never
    instead of, the canonical guard.
@@ -76,9 +127,10 @@ The fence:
 # <<< agent-rules hub <<<
 ```
 
-`block` isn't live: re-run `install.sh` after editing `core.md`. `doctor.sh` checksums the
-fenced region and fails on drift. Converting `link` → `block` keeps a pre-existing file below
-the fence; a file with mismatched markers is backed up to `.bak` first.
+`block` isn't live: re-run the installer after editing `core.md`. Profile installs also need a
+rerun to regenerate the shared output. `doctor.sh` compares the fenced content and fails on
+managed drift. Profile installs refuse mismatched markers; the legacy installer backs those
+files up to `.bak`.
 
 Codex is `block`: it doesn't expand `@import` lines and has no extra-instructions key. Claude
 stays a private real file that pulls the hub in with one line

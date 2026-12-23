@@ -11,6 +11,28 @@ set -uo pipefail
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 fail=0
 notinstalled=0
+# shellcheck source=setup/profile.sh
+. "$REPO/setup/profile.sh"
+PROFILE_HOME="${XDG_CONFIG_HOME:-$HOME/.config}/agent-rules"
+GENERATED="$PROFILE_HOME/generated-rules.md"
+profile_args "$@" && [ "$DRY" -eq 0 ] && [ "$CONFIGURE" -eq 0 ] || {
+  echo 'Usage: doctor.sh [--profile FILE]' >&2; exit 2
+}
+HUB="$REPO/core.md"
+if [ -n "$PROFILE" ]; then
+  profile_load "$PROFILE" || { echo 'FAIL: invalid profile' >&2; exit 2; }
+  rendered=$(mktemp) || exit 1
+  trap 'rm -f "$rendered"' EXIT
+  profile_render > "$rendered" || { echo 'FAIL: could not render profile rules' >&2; exit 1; }
+  HUB="$GENERATED"
+  if [ -f "$HUB" ] && [ ! -L "$HUB" ] && cmp -s "$rendered" "$HUB"; then
+    echo 'ok: generated rules match the profile'
+  else
+    echo 'FAIL: generated rules are missing or drifted'; fail=1
+  fi
+elif [ -e "$GENERATED" ] || [ -L "$GENERATED" ]; then
+  echo 'FAIL: profiled rules are installed; pass --profile FILE to verify them' >&2; exit 1
+fi
 
 # grep -rIl over the tree, honoring the same exclusions the private gate uses. Prints
 # matching paths (excluding this script + the two files that legitimately name the sentinel).
@@ -57,7 +79,17 @@ check_link() {  # check_link <dest> <expected-src>
 BLOCK_BEGIN='# >>> agent-rules hub (managed by install.sh — do not edit) >>>'
 BLOCK_END='# <<< agent-rules hub <<<'
 check_block() {  # check_block <dest> <expected-src> — fenced region must equal hub file verbatim
-  local dest="$1" want="$2"
+  local dest="$1" want="$2" draft
+  if [ -n "$PROFILE" ]; then
+    draft=$(mktemp) || { fail=1; return; }
+    if profile_block "$want" "$dest" "$draft" "$BLOCK_BEGIN" "$BLOCK_END" && cmp -s "$draft" "$dest"; then
+      echo "ok: $dest managed block matches the profile"
+    else
+      echo "FAIL: $dest managed block is missing or drifted"; fail=1
+    fi
+    rm -f "$draft"
+    return
+  fi
   if [ ! -e "$dest" ]; then
     echo "warn: $dest has no managed block (run ./setup/install.sh)"; notinstalled=1; return
   fi
@@ -82,9 +114,11 @@ while read -r tool loadpoint hubfile mode; do
   if [ ! -d "$(dirname "$dest")" ]; then
     echo "skip (not installed): $tool ($dest)"; continue
   fi
+  source="$REPO/$hubfile"
+  if [ "$hubfile" = core.md ]; then source="$HUB"; fi
   case "${mode:-link}" in
-    block) check_block "$dest" "$REPO/$hubfile" ;;
-    link|'') check_link "$dest" "$REPO/$hubfile" ;;
+    block) if [ "$source" = "$GENERATED" ]; then source="$rendered"; fi; check_block "$dest" "$source" ;;
+    link|'') check_link "$dest" "$source" ;;
     *) echo "FAIL: $tool has unknown mode '$mode' in map (want link|block)"; fail=1 ;;
   esac
 done < "$REPO/map"
@@ -106,6 +140,9 @@ else
       catalog="$(workflow_catalog "$target")" || {
         echo "FAIL: workflow '$name' has unknown target '$target'"; fail=1; continue
       }
+      if [ -n "$PROFILE" ] && [ "$target" != agents ] && [ ! -d "$(dirname "$catalog")" ]; then
+        echo "skip (not installed): $target ($catalog/$name)"; continue
+      fi
       dest="$catalog/$name"
       if [ -d "$dest" ] && [ ! -L "$dest" ] && \
          [ "$(cd "$src" && pwd -P)" = "$(cd "$dest" && pwd -P)" ]; then
@@ -143,16 +180,25 @@ echo "== claude: personal overlay imports the hub =="
 # @imports core.md. Claude Code reads it directly, so there is no ~/.claude/CLAUDE.md.
 if [ -d "$HOME/.claude" ]; then
   if [ -f "$HOME/.claude/AGENTS.md" ]; then
-    if grep -q "^@$REPO/core.md" "$HOME/.claude/AGENTS.md"; then
-      echo "ok: ~/.claude/AGENTS.md imports $REPO/core.md"
+    if [ -n "$PROFILE" ]; then
+      claude_draft=$(mktemp) || exit 1
+      if profile_claude "$HOME/.claude/AGENTS.md" "$claude_draft" && cmp -s "$claude_draft" "$HOME/.claude/AGENTS.md"; then
+        echo "ok: ~/.claude/AGENTS.md imports $HUB"
+      else
+        echo "FAIL: ~/.claude/AGENTS.md does not have exactly one current managed import"; fail=1
+      fi
+      rm -f "$claude_draft"
+    elif grep -Fxq "@$HUB" "$HOME/.claude/AGENTS.md"; then
+      echo "ok: ~/.claude/AGENTS.md imports $HUB"
     else
-      echo "warn: ~/.claude/AGENTS.md has no '@$REPO/core.md' line — hub rules not loaded by Claude"; notinstalled=1
+      echo "warn: ~/.claude/AGENTS.md has no '@$HUB' line — hub rules not loaded by Claude"; notinstalled=1
     fi
   else
     echo "warn: ~/.claude/AGENTS.md missing (run ./setup/install.sh to create the stub)"; notinstalled=1
   fi
   if [ -e "$HOME/.claude/CLAUDE.md" ] || [ -L "$HOME/.claude/CLAUDE.md" ]; then
-    echo "warn: ~/.claude/CLAUDE.md exists; merge it into AGENTS.md and remove it"; notinstalled=1
+    echo "warn: ~/.claude/CLAUDE.md exists; review it for conflicting instructions"
+    if [ -z "$PROFILE" ]; then notinstalled=1; fi
   else
     echo "ok: no ~/.claude/CLAUDE.md (Claude Code reads AGENTS.md)"
   fi
@@ -165,12 +211,14 @@ check_seeded() {  # check_seeded <dest> — one-time-copy target; just needs to 
   elif [ -e "$dest" ]; then echo "warn: $dest present but not executable (chmod +x it)"; notinstalled=1
   else echo "warn: $dest not seeded (run ./setup/install.sh)"; notinstalled=1; fi
 }
-check_seeded "$HOME/.claude/statusline.sh"
+if [ -z "$PROFILE" ] || [ -d "$HOME/.claude" ]; then check_seeded "$HOME/.claude/statusline.sh"; fi
 
 echo "== privacy guard =="
 if [ -x "$REPO/check-privacy.sh" ]; then echo "ok: check-privacy.sh present + executable"
 else echo "FAIL: check-privacy.sh missing or not executable"; fail=1; fi
-if [ -L "$REPO/.git/hooks/pre-commit" ] && [ "$(readlink "$REPO/.git/hooks/pre-commit")" = "$REPO/setup/hooks/pre-commit" ]; then
+if [ -n "$PROFILE" ] && [ ! -d "$REPO/.git" ]; then
+  echo 'skip: no checkout-local .git/hooks directory to verify'
+elif [ -L "$REPO/.git/hooks/pre-commit" ] && [ "$(readlink "$REPO/.git/hooks/pre-commit")" = "$REPO/setup/hooks/pre-commit" ]; then
   echo "ok: pre-commit hook installed (ours)"
 elif [ -e "$REPO/.git/hooks/pre-commit" ]; then
   echo "warn: a pre-commit hook exists but is NOT this repo's guard hook"; notinstalled=1
@@ -181,6 +229,16 @@ if [ -f "$HOME/.config/agent-rules/private-patterns" ]; then
   echo "ok: private pattern file present"
 else
   echo "warn: no ~/.config/agent-rules/private-patterns (guard runs generic checks only)"; notinstalled=1
+fi
+
+if [ -n "$PROFILE" ]; then
+  if [ "$notinstalled" -ne 0 ]; then fail=1; fi
+  if [ "$RECALL" = on ] && [ ! -f "$HOME/.recall/recall.py" ]; then
+    echo 'FAIL: Recall was selected but its launcher was not seeded'; fail=1
+  fi
+  if [ "$fail" -ne 0 ]; then echo 'DOCTOR FOUND PROFILE ISSUES'; exit 1; fi
+  echo 'DOCTOR OK (profile matches managed outputs)'
+  exit 0
 fi
 
 echo "== recall (skipped if not set up) =="
