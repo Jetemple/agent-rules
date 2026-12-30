@@ -67,7 +67,7 @@ needs_footer=needed
 recall=off
 ```
 
-- `herdr_launch` allows the named Herdr child launch only after you ask for Herdr subagents.
+- `herdr_launch` allows the named Herdr child launch only after you ask for subagents.
   `herdr_cleanup` covers only children the agent started and whose results it accepted. Neither
   switch installs Herdr, and cleanup alone grants no launch permission.
 - `needs_footer` is `always`, `needed`, or `off`. For existing unprofiled installs, the core

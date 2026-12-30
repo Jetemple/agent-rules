@@ -13,6 +13,12 @@ Use the parts of this workflow that fit the task. Start with the most promising 
 **Choose the first route before searching.** Respect the user's current tool and source limits first. If they request `ff` or their signed-in Firefox, use `ff` first.
 
 - **Find a specific tweet or X post:** Read the local config below before any web search. If `ff_first_for_tweets` is boolean `true` and `x` is enabled, search X directly with `ff` first, read-only, without asking again. Start at `https://x.com/search?q=<url-encoded clues>&src=typed_query` using the tab rules in step 4. Stop on a verified match. This opt-in does not cover sweeps, other sites, or general research.
+- **Follow up on a post found through `ff`:** Stay in `ff` for its images, replies, and quotes. For images, open `<post>/photo/1` and read the full-size URLs with the command below. Don't use mirrors or scrape news sites for them. If you find a near match, show it.
+
+  ```sh
+  ff -s <tab> js 'JSON.stringify([...document.querySelectorAll("img")].map(i => i.currentSrc).filter(u => u.includes("pbs.twimg.com/media")))'
+  ```
+
 - **Otherwise:** Start with public search, public pages, and direct APIs. Ask for Firefox only when it would materially help and public routes aren't enough. Naming a platform or invoking `/web-scout` alone isn't consent. Do not bypass access controls or send private clues to external sources without authorization.
 
 **Browser recipes use `ff`**, the CLI from [firefox-agent-bridge](https://github.com/Jetemple/firefox-agent-bridge). The direct-search recipes for X, Reddit, and configured `custom` sites use it. Check it only when taking a consented browser route:
