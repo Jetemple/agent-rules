@@ -34,6 +34,9 @@ machines. Tool-specific or personal detail lives in each tool's own file, not he
 - **Reference library.** If `${AGENT_LIBRARY:-~/syncthing/library}/INDEX.md` exists, check it
   before giving domain advice on a topic it lists. Follow the index to the matching section, read
   only that section, and cite book, chapter, and section. Mark anything not from the book as yours.
+- **Do small jobs yourself.** Do small, self-contained jobs yourself, including ordinary bug fixes.
+  Start a helper only when the human asks, for an independent review, for large or noisy searches,
+  for bulk mechanical work a cheaper model can do, or for big pieces that can run in parallel.
 - **No nested coding-agent CLIs.** Never invoke an external coding-agent CLI (`opencode`,
   `codex exec`, `claude`, or equivalent), whether directly, through a wrapper, or as a fallback,
   unless the human explicitly approves that exact invocation. General authorization to implement,
@@ -46,6 +49,10 @@ machines. Tool-specific or personal detail lives in each tool's own file, not he
   local `ff_first_for_tweets` setting before searching. An explicit `true` is standing consent
   to search X read-only with `ff` for that task only. Current user restrictions take priority.
   If unclear, ask first.
+- **Blocked page: try `ff` once.** Exception to the opt-in rule above. If a public page blocks a
+  normal fetch (403, 429, captcha or empty page), try `ff` once, read-only, in your own named tab,
+  before giving up. No need to ask. Stop at a captcha or login wall. Never open profile pages that
+  show who viewed them.
 - **Driving the user's own signed-in browser.** Other agents may be using it at the same time.
   Work only in a tab you opened under a name unique to you, and target that tab on every call;
   never act on a shared default tab or the tab the user is viewing. Never switch or focus the
