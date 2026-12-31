@@ -870,9 +870,9 @@ def cmd_recall(q, k=5, pool=20, mode=None, caller=None):
         cur.execute(f"SELECT {cols} FROM chunks WHERE id=?", (cid,))
         source, path, rel, line, txt = cur.fetchall()[0]
         cite = _citation(source, path, rel)
-        if extra and cite in shown:
+        if extra and path in shown:     # by path: two sources may share a label
             continue
-        shown.add(cite)
+        shown.add(path)
         snippet = _snippet(txt, q, width=EXTRA_WIDTH) if extra else _snippet(txt, q)
         tag = "V+K" if cid in vec_ids and cid in fts_ids else ("V" if cid in vec_ids else "K")
         print(f"[{tag}] {cite}:{line}\n    {snippet}\n")

@@ -1038,11 +1038,12 @@ class RecallMinResultsTests(unittest.TestCase):
     """min_results adds short rows for notes not already shown; the caller's own rows
     never change."""
 
-    def _search(self, k, min_results, **kwargs):
+    def _search(self, k, min_results, roots=None, **kwargs):
         long = "lease " + " ".join(f"filler{i:03}" for i in range(80))
         # chunk ids in rank order; 1 and 2 are the same note, as are 3 and 4
         rels = {1: "a.md", 2: "a.md", 3: "b.md", 4: "b.md", 5: "c.md", 6: "d.md"}
-        rows = {i: ("n", f"/m/n/{rel}", rel, i, long) for i, rel in rels.items()}
+        roots = roots or {}
+        rows = {i: ("n", f"{roots.get(i, '/m/n')}/{rel}", rel, i, long) for i, rel in rels.items()}
         cur = _RecallCursor(True, vec_ids=list(rels), fts_ids=[], rows=rows)
         con = types.SimpleNamespace(cursor=lambda: cur)
         with tempfile.TemporaryDirectory() as td:
@@ -1067,6 +1068,11 @@ class RecallMinResultsTests(unittest.TestCase):
     def test_adds_one_row_per_new_note_after_the_callers_rows(self):
         out, _ = self._search(1, 3)
         self.assertEqual(self._cites(out), ["n/a.md:1", "n/b.md:3", "n/c.md:5"])
+
+    def test_two_files_with_the_same_citation_are_both_listed(self):
+        """Two source folders may share a label, so the citation is not the file."""
+        out, _ = self._search(1, 2, roots={2: "/m/other"})
+        self.assertEqual(self._cites(out), ["n/a.md:1", "n/a.md:2"])
 
     def test_the_callers_rows_are_byte_identical(self):
         self.assertTrue(self._search(2, 10)[0].startswith(self._search(2, 0)[0]))
