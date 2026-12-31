@@ -60,7 +60,7 @@ in-context summary is usually enough — don't burn tokens re-paging what you re
 ### 2. Dedup against existing memory
 For each candidate, check it isn't already captured by querying recall:
 ```sh
-python3 ~/.recall/recall.py "the candidate fact in a few words" -k 3
+RECALL_MIN_RESULTS=0 python3 ~/.recall/recall.py "the candidate fact in a few words" -k 3
 ```
 If a near-match comes back `[V+K]`/`[V]` at #1, it's likely already covered — drop
 it, or plan to *extend* that file rather than create a duplicate. Files written in the last few
@@ -122,7 +122,7 @@ published index", and skip the spot-check for now.
 
 Then confirm one new memory is retrievable:
 ```sh
-python3 ~/.recall/recall.py "a question the new memory should answer" -k 2
+RECALL_MIN_RESULTS=0 python3 ~/.recall/recall.py "a question the new memory should answer" -k 2
 ```
 It should rank #1. If it loses to a sibling, **sharpen its `description:`** — the
 highest-leverage fix (moves colliders back to #1 without touching the ranker).
