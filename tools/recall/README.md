@@ -244,6 +244,14 @@ is attribution, not authentication. Set `"query_log": false` in `config.json`, o
 tail -5 ~/.recall/logs/queries.jsonl | python3 -m json.tool --json-lines
 ```
 
+### Minimum results
+
+`"min_results": 10` in `config.json` (or `RECALL_MIN_RESULTS=10`) lists more notes when a
+search asks for fewer. The `-k` results come first and do not change; after them come rows
+with a 120-character snippet, one per note not already shown, until 10 rows are listed or the
+matches run out. The default, 0, adds nothing. Set `RECALL_MIN_RESULTS=0` for a caller that
+needs short output. Added rows are marked `"extra": true` in the query log.
+
 ## Agent integration
 
 `recall` is a plain CLI — any agent that can run a shell command can use it, no MCP server.

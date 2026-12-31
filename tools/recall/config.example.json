@@ -8,6 +8,7 @@
   "read_only": false,
   "inbox": "~/notes/memory/_inbox",
   "retrieval_mode": "vector",
+  "min_results": 0,
   "exclude_files": ["MEMORY.md"],
   "exclude_dirs": ["00_inbox/_reports", "00_inbox/_capture_queue", "_inbox"],
   "include_dirs": [],

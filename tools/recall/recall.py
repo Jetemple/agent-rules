@@ -76,6 +76,9 @@ class EmbedTooLong(EmbedUnavailable):
 #                         archives stay out, and exclude_dirs still wins.
 #   embed_url       str   embeddings endpoint (OpenAI-compatible)
 #   embed_model     str   embeddings model id
+#   min_results     int   when a search asks for fewer, add short rows for notes not
+#                         already shown until this many are listed (default 0: off).
+#                         RECALL_MIN_RESULTS overrides it.
 #   query_log       str|false  where each search is appended as one JSON line
 #                         (default ~/.recall/logs/queries.jsonl; false turns it off).
 #                         RECALL_QUERY_LOG overrides it ("off" disables).
@@ -104,6 +107,11 @@ def _boolean(value, field):
     if normalized in {"0", "false", "no", "off", ""}:
         return False
     raise ValueError(f"{field} must be a boolean value")
+
+def _count(value, field):
+    if isinstance(value, bool) or not str(value).strip().isdecimal():
+        raise ValueError(f"{field} must be a whole number, 0 or more")
+    return int(value)
 
 def _query_log_path(raw_value):
     """Resolve the query-log file, or None when logging is switched off."""
@@ -215,6 +223,8 @@ def load_config():
         "include_dirs": _include_dir_list(raw.get("include_dirs")),
         "embed_url": _env("RECALL_EMBED_URL") or raw.get("embed_url") or "http://localhost:8080/v1/embeddings",
         "embed_model": _env("RECALL_EMBED_MODEL") or raw.get("embed_model") or "ggml-org/embeddinggemma-300M-GGUF:Q8_0",
+        "min_results": _count(_env("RECALL_MIN_RESULTS") or raw.get("min_results", 0),
+                              "min_results"),
         "query_log": _query_log_path(raw.get("query_log")),
     }
 
@@ -242,6 +252,8 @@ EXCLUDE_DIR_PREFIXES = CFG["exclude_dirs"]
 INCLUDE_DIR_PATHS = CFG["include_dirs"]
 EMBED_URL     = CFG["embed_url"]
 MODEL         = CFG["embed_model"]
+MIN_RESULTS   = CFG["min_results"]
+EXTRA_WIDTH   = 120                     # snippet width of the rows min_results adds
 QUERY_LOG     = CFG["query_log"]
 QUERY_LOG_MAX_BYTES = 5 * 1024 * 1024   # then the file rotates to queries.jsonl.1
 
@@ -831,10 +843,11 @@ def cmd_recall(q, k=5, pool=20, mode=None, caller=None):
             scores[cid] = scores.get(cid, 0) + 1.0 / (RRF_K + rank)
         for rank, cid in enumerate(fts_ids):
             scores[cid] = scores.get(cid, 0) + 1.0 / (RRF_K + rank)
-        top = sorted(scores, key=scores.get, reverse=True)[:k]
+        ranked = sorted(scores, key=scores.get, reverse=True)
     else:
         # vector mode: cosine order is authoritative
-        top = vec_ids[:k]
+        ranked = vec_ids
+    top = ranked[:k]
     if not top:
         print("(no matches)")
         record["ms"] = round((time.time() - started) * 1000)
@@ -844,17 +857,26 @@ def cmd_recall(q, k=5, pool=20, mode=None, caller=None):
         print(f"note: low confidence (best match {best_sim:.2f}); "
               f"the answer may not be in the index.")
     cols = _chunk_select_columns(cur)
-    for cid in top:
+    shown = set()
+    for position, cid in enumerate(ranked):
+        # past the caller's own k: only fill up to MIN_RESULTS, one short row per new note
+        extra = position >= len(top)
+        if extra and len(record["hits"]) >= MIN_RESULTS:
+            break
         cur.execute(f"SELECT {cols} FROM chunks WHERE id=?", (cid,))
         source, path, rel, line, txt = cur.fetchall()[0]
         cite = _citation(source, path, rel)
-        snippet = _snippet(txt, q)
+        if extra and cite in shown:
+            continue
+        shown.add(cite)
+        snippet = _snippet(txt, q, width=EXTRA_WIDTH) if extra else _snippet(txt, q)
         tag = "V+K" if cid in vec_ids and cid in fts_ids else ("V" if cid in vec_ids else "K")
         print(f"[{tag}] {cite}:{line}\n    {snippet}\n")
         record["hits"].append({
             "cite": f"{cite}:{line}", "tag": tag,
             "vec_rank": vec_ids.index(cid) + 1 if cid in vec_ids else None,
             "fts_rank": fts_ids.index(cid) + 1 if cid in fts_ids else None,
+            **({"extra": True} if extra else {}),
         })
     record["ms"] = round((time.time() - started) * 1000)
     _log_query(record)

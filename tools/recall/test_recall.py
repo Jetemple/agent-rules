@@ -1020,6 +1020,69 @@ class RecallSnippetTests(unittest.TestCase):
         self.assertIn("lease renewal", lines[1])
 
 
+class RecallMinResultsTests(unittest.TestCase):
+    """min_results adds short rows for notes not already shown; the caller's own rows
+    never change."""
+
+    def _search(self, k, min_results, **kwargs):
+        long = "lease " + " ".join(f"filler{i:03}" for i in range(80))
+        # chunk ids in rank order; 1 and 2 are the same note, as are 3 and 4
+        rels = {1: "a.md", 2: "a.md", 3: "b.md", 4: "b.md", 5: "c.md", 6: "d.md"}
+        rows = {i: ("n", f"/m/n/{rel}", rel, i, long) for i, rel in rels.items()}
+        cur = _RecallCursor(True, vec_ids=list(rels), fts_ids=[], rows=rows)
+        con = types.SimpleNamespace(cursor=lambda: cur)
+        with tempfile.TemporaryDirectory() as td:
+            module = load_engine(Path(td), {
+                "sources": [{"label": "n", "path": "~/n"}],
+                "retrieval_mode": "vector", "min_results": min_results})
+            log = mock.Mock()
+            with mock.patch.object(module, "connect", return_value=(con, cur)), \
+                 mock.patch.object(module, "embed", mock.Mock(return_value=[0.0] * 768)), \
+                 mock.patch.object(module, "_log_query", log), \
+                 contextlib.redirect_stdout(io.StringIO()) as out:
+                module.cmd_recall("lease", k=k, **kwargs)
+        return out.getvalue(), log.call_args.args[0]
+
+    def _cites(self, out):
+        return [line.split("] ")[1] for line in out.splitlines() if line.startswith("[")]
+
+    def test_off_by_default_and_when_the_caller_asks_for_enough(self):
+        self.assertEqual(self._cites(self._search(2, 0)[0]), ["n/a.md:1", "n/a.md:2"])
+        self.assertEqual(self._search(4, 0)[0], self._search(4, 4)[0])
+
+    def test_adds_one_row_per_new_note_after_the_callers_rows(self):
+        out, _ = self._search(1, 3)
+        self.assertEqual(self._cites(out), ["n/a.md:1", "n/b.md:3", "n/c.md:5"])
+
+    def test_the_callers_rows_are_byte_identical(self):
+        self.assertTrue(self._search(2, 10)[0].startswith(self._search(2, 0)[0]))
+
+    def test_stops_when_the_pool_runs_out(self):
+        self.assertEqual(len(self._cites(self._search(1, 50)[0])), 4)
+
+    def test_added_rows_are_short_and_marked_in_the_log(self):
+        out, record = self._search(1, 3)
+        snippets = [line.strip() for line in out.splitlines() if line.startswith("    ")]
+        self.assertGreater(len(snippets[0]), 200)
+        self.assertTrue(all(len(s) <= 120 for s in snippets[1:]))
+        self.assertEqual([h.get("extra", False) for h in record["hits"]], [False, True, True])
+        self.assertEqual(record["k"], 1)
+
+    def test_k_zero_still_prints_no_matches(self):
+        self.assertEqual(self._search(0, 10)[0], "(no matches)\n")
+
+    def test_bad_values_are_refused_and_env_overrides(self):
+        base = {"sources": [{"label": "n", "path": "~/n"}]}
+        for bad in (-1, True, "many", 2.5, None):
+            with self.subTest(bad=bad), tempfile.TemporaryDirectory() as td:
+                with self.assertRaisesRegex(ValueError, "min_results"):
+                    load_engine(Path(td), {**base, "min_results": bad})
+        with tempfile.TemporaryDirectory() as td:
+            module = load_engine(Path(td), {**base, "min_results": 10},
+                                 {"RECALL_MIN_RESULTS": "0"})
+            self.assertEqual(module.MIN_RESULTS, 0)
+
+
 class RecallLowConfidenceTests(unittest.TestCase):
     """A weak best match gets one note line before the hits; hit lines are unchanged."""
 
