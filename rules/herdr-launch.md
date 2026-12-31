@@ -5,6 +5,9 @@
   empty, add `--label "herdr.space=$SPACE"` before `--cwd`, which gives each child its own tab.
   Use `pi` unless they name another agent. Never substitute a one-shot or hidden run (`pi -p`, `agy -p`, a background job).
   Give each child a bounded task and verify it is attached to your terminal and received the task.
-  Do not let children launch their own agents unless the human explicitly asks.
+  Include this instruction in every launch prompt, substituting your actual terminal ID for `<parent-id>`:
+  “When done or blocked, run `hc send <parent-id> 'Summary or blocker'` with your actual result or
+  blocker before posting your final reply.” Do not let children launch their own agents unless the
+  human explicitly asks.
 - **No other nested coding-agent CLIs.** Outside the Herdr exception, a launch requires the
   human to approve that exact invocation. Built-in bounded delegation tools remain allowed.
