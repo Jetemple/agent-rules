@@ -806,6 +806,20 @@ class RecallRankingTests(unittest.TestCase):
             out = _run_recall(module, cur)
             self.assertIn("folder/a.md:10", out)
 
+    def test_leftover_keyword_entry_is_skipped(self):
+        """A keyword entry whose chunk is gone must not reach the results: the
+        display step has no row to print and the whole search would crash."""
+        with tempfile.TemporaryDirectory() as td:
+            module = self._module(td, "hybrid")
+            cur = sqlite3.connect(":memory:").cursor()
+            cur.execute("CREATE TABLE chunks(id INTEGER PRIMARY KEY, txt TEXT)")
+            cur.execute("CREATE VIRTUAL TABLE fts USING fts5(txt, content='chunks', content_rowid='id')")
+            cur.execute("INSERT INTO chunks VALUES (2, 'parking garage notes')")
+            for rowid, txt in ((1, "parking"), (2, "parking garage notes")):
+                cur.execute("INSERT INTO fts(rowid, txt) VALUES (?, ?)", (rowid, txt))
+            # pool=1: the leftover must not use up the only slot either
+            self.assertEqual(module._fts_ids(cur, "parking", 1), [2])
+
     def test_both_arms_unavailable_prints_no_matches(self):
         with tempfile.TemporaryDirectory() as td:
             module = self._module(td, "vector")

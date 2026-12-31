@@ -768,19 +768,23 @@ def _fts_ids(cur, q, pool):
     """Keyword recall that survives a damaged FTS5 rank: try ranked, then
     unranked, then give up cleanly. FTS auxiliary metadata can be corrupted
     independently of the postings; keyword recall should degrade, not crash.
+    Entries whose chunk no longer exists are left out: there is nothing to show.
+    That check is EXISTS on purpose: `rowid IN (SELECT ...)` took seconds, not ms.
 
     Both `ValueError` and `sqlite3.DatabaseError` are caught on purpose: the
     libsql build raises `ValueError` for DB-level errors, stock sqlite3 raises
     `DatabaseError`. Do not narrow this to one of them."""
     try:
-        cur.execute("SELECT rowid FROM fts WHERE fts MATCH ? ORDER BY rank LIMIT ?",
+        cur.execute("SELECT rowid FROM fts WHERE fts MATCH ? "
+                    "AND EXISTS (SELECT 1 FROM chunks WHERE id = fts.rowid) ORDER BY rank LIMIT ?",
                     (fts_query(q), pool))
         return [r[0] for r in cur.fetchall()]
     except (ValueError, sqlite3.DatabaseError) as e:
         print(f"recall: keyword ranking unavailable ({e}); using unranked keywords.",
               file=sys.stderr)
     try:
-        cur.execute("SELECT rowid FROM fts WHERE fts MATCH ? LIMIT ?",
+        cur.execute("SELECT rowid FROM fts WHERE fts MATCH ? "
+                    "AND EXISTS (SELECT 1 FROM chunks WHERE id = fts.rowid) LIMIT ?",
                     (fts_query(q), pool))
         return [r[0] for r in cur.fetchall()]
     except (ValueError, sqlite3.DatabaseError) as e:
